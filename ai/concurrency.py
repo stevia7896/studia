@@ -39,7 +39,7 @@ class ParallelAnswers:
 
     Refill only when the caller resumes iteration after handling an answer.
     """
-    def __init__(self, ai, questions, max_workers, clock):
+    def __init__(self, ai, questions, max_workers, clock, cancel_event=None):
         self.config = replace(ai.config)
         self.questions = questions
         self.max_workers = max_workers
@@ -47,6 +47,7 @@ class ParallelAnswers:
         self.fatal_error = None
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=child_thread_name('ai-answer'))
         self.stopped = threading.Event()
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self.cooldown_lock = threading.Lock()
         self.cooldown_until = 0.0
         self.results = {}
@@ -54,12 +55,12 @@ class ParallelAnswers:
         self.next_index = 0
 
     def _wait_for_service(self):
-        while not self.stopped.is_set():
+        while not self.stopped.is_set() and not self.cancel_event.is_set():
             with self.cooldown_lock:
                 delay = self.cooldown_until - time.monotonic()
             if delay <= 0:
                 return
-            self.stopped.wait(delay)
+            self.stopped.wait(min(delay, 0.1))
         raise CancelledError()
 
     def _generate(self, q):
@@ -67,7 +68,7 @@ class ParallelAnswers:
         try:
             for attempt in range(3):
                 self._wait_for_service()
-                if self.stopped.is_set():
+                if self.stopped.is_set() or self.cancel_event.is_set():
                     raise CancelledError()
                 try:
                     return client.answer(model_question(q))
@@ -83,8 +84,11 @@ class ParallelAnswers:
                         if hasattr(exc, 'retry_after'):
                             failure.retry_after = exc.retry_after
                         raise failure from None
-                    if not isinstance(exc, AIServiceError) and self.stopped.wait(delay):
-                        raise CancelledError()
+                    if not isinstance(exc, AIServiceError):
+                        until = time.monotonic() + delay
+                        while time.monotonic() < until:
+                            if self.stopped.is_set() or self.cancel_event.wait(max(0, min(until - time.monotonic(), 0.1))):
+                                raise CancelledError()
         finally:
             client.session.close()
 
@@ -106,13 +110,16 @@ class ParallelAnswers:
     def answers(self):
         """Yield (original position, answer or error) as results become ready."""
         while self.next_index < len(self.questions) or self.futures or self.results:
+            if self.cancel_event.is_set():
+                raise CancelledError()
             self.clock.check()
             self._collect([future for future in self.futures if future.done()])
             # Handle buffered results before starting anything else: a result
             # may stop this paper entirely.
             if not self.results and not self.stopped.is_set():
                 while (self.next_index < len(self.questions) and
-                       len(self.futures) + len(self.results) < self.max_workers):
+                       len(self.futures) + len(self.results) < self.max_workers and
+                       not self.cancel_event.is_set()):
                     self.clock.check()
                     position = self.next_index
                     self.next_index += 1

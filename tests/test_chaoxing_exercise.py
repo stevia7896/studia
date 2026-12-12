@@ -1,11 +1,14 @@
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
-from ai.client import AIResponseError, AIServiceError
+from ai.client import AIError, AIResponseError, AIServiceError, AITransientServiceError
 from ChaoxingMain.api import ChaoxingError, WorkUnavailable
+from ChaoxingMain.decode import decode_questions_info
 from ChaoxingMain.exercise import (
     ChaoxingExerciseRunner,
     encode_answer,
+    model_question,
     prompt_title,
     unsupported_reason,
 )
@@ -90,6 +93,14 @@ def runner(client, ai, **kwargs):
 
 
 class AnswerEncodingTest(unittest.TestCase):
+    def test_contiguous_multiple_choice_letters_are_validated_individually(self):
+        question = self.question("1", ["A. 甲", "B. 乙", "C. 丙"], "multiple")
+        for answer, expected in (("AC", "AC"), ("abc", "ABC"), (" ca ", "AC")):
+            self.assertEqual(encode_answer(question, answer), expected)
+        for answer in ("AA", "AD", ""):
+            with self.assertRaises(ValueError):
+                encode_answer(question, answer)
+
     def question(self, type_code, options, kind):
         # 复用解码器，避免手写选项结构；页面只需要一道题。
         from ChaoxingMain.decode import decode_questions_info
@@ -163,6 +174,162 @@ class UnsupportedTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def test_parallel_homework_uses_bounded_workers_and_one_platform_write(self):
+        barrier = threading.Barrier(2)
+
+        class ConcurrentAI(FakeAI):
+            def answer(self, question):
+                barrier.wait(timeout=1)
+                return super().answer(question)
+
+        client, ai = FakeClient(work_page(SINGLE, MULTIPLE)), ConcurrentAI()
+        result = runner(client, ai, auto_submit=True, max_workers=2).run(COURSE, POINT, JOB, JOB_INFO)
+        self.assertEqual(result['status'], 'submitted')
+        self.assertEqual(len(ai.asked), 2)
+        self.assertEqual(len(client.payloads), 1)
+
+    def test_parallel_service_failure_or_cancel_stops_dispatch_and_submission(self):
+        for fatal in (True, False):
+            cancel = threading.Event()
+            barrier = threading.Barrier(2)
+
+            class StoppingAI(FakeAI):
+                def answer(self, question):
+                    self.asked.append(question)
+                    barrier.wait(timeout=1)
+                    if fatal:
+                        raise AIServiceError('down')
+                    cancel.set()
+                    return {'answer': 'B'}
+
+            client, ai = FakeClient(work_page(SINGLE, MULTIPLE, JUDGEMENT)), StoppingAI()
+            work = runner(client, ai, auto_submit=True, max_workers=2, cancel_event=cancel)
+            if fatal:
+                with self.assertRaises(AIServiceError):
+                    work.run(COURSE, POINT, JOB, JOB_INFO)
+            else:
+                self.assertEqual(work.run(COURSE, POINT, JOB, JOB_INFO)['status'], 'cancelled')
+            self.assertEqual(len(ai.asked), 2)
+            self.assertEqual(client.payloads, [])
+
+    def test_parallel_real_ai_owns_and_closes_per_worker_sessions(self):
+        from ai.client import AIClient, AIConfig
+        ai = AIClient(AIConfig('https://example.org/v1', 'model', 'key'))
+        self.addCleanup(ai.session.close)
+        barrier = threading.Barrier(2)
+        clients = []
+
+        def initialize(worker, config):
+            worker.config = config
+            worker.session = Mock()
+            clients.append(worker)
+
+        def answer(worker, question):
+            barrier.wait(timeout=1)
+            return {'answer': ANSWERS[question['title']]}
+
+        client = FakeClient(work_page(SINGLE, MULTIPLE))
+        with patch.object(AIClient, '__init__', initialize), patch.object(AIClient, 'answer', answer):
+            result = runner(client, ai, max_workers=2).run(COURSE, POINT, JOB, JOB_INFO)
+        self.assertEqual(result['status'], 'saved')
+        self.assertEqual(len(clients), 2)
+        for worker in clients:
+            worker.session.close.assert_called_once()
+
+    def test_blank_count_is_forwarded_only_when_present(self):
+        question = decode_questions_info(work_page(COMPLETION))["questions"][0]
+        self.assertNotIn("blank_count", model_question(question))
+        question["blank_count"] = 2
+        self.assertEqual(model_question(question)["blank_count"], 2)
+
+    def test_retryable_ai_errors_retry_only_ai_and_preserve_backoff(self):
+        for error_type in (AIResponseError, AITransientServiceError):
+            with self.subTest(error_type=error_type):
+                client, ai, sleep = FakeClient(work_page(SINGLE)), Mock(), Mock()
+                error = error_type("稍后重试")
+                error.retry_after = 1.5
+                ai.answer.side_effect = [error, error, {"answer": "B"}]
+                result = ChaoxingExerciseRunner(client, ai, auto_submit=True, sleep=sleep).run(COURSE, POINT, JOB, JOB_INFO)
+                self.assertEqual(result["status"], "submitted")
+                self.assertEqual(ai.answer.call_count, 3)
+                self.assertEqual(sum(call.args[0] for call in sleep.call_args_list), 3.5)
+                self.assertTrue(all(call.args[0] <= 0.25 for call in sleep.call_args_list))
+                self.assertEqual(len(client.payloads), 1)
+
+    def test_retry_exhaustion_keeps_question_errors_and_raises_service_errors(self):
+        for error, attempts in ((AIError("单题错误"), 1), (AIResponseError("格式错误"), 3),
+                                (AIServiceError("认证失败"), 1), (AITransientServiceError("暂时不可用"), 3)):
+            with self.subTest(error=type(error)):
+                client, ai = FakeClient(work_page(SINGLE)), Mock()
+                ai.answer.side_effect = error
+                task = runner(client, ai)
+                if isinstance(error, AIServiceError):
+                    with self.assertRaises(type(error)):
+                        task.run(COURSE, POINT, JOB, JOB_INFO)
+                else:
+                    result = task.run(COURSE, POINT, JOB, JOB_INFO)
+                    self.assertEqual(result["status"], "error")
+                self.assertEqual(ai.answer.call_count, attempts)
+                self.assertEqual(client.payloads, [])
+
+    def test_retry_after_is_capped(self):
+        ai, sleep = Mock(), Mock()
+        error = AITransientServiceError("限流")
+        error.retry_after = 999
+        ai.answer.side_effect = [error, {"answer": "B"}]
+        result = ChaoxingExerciseRunner(FakeClient(work_page(SINGLE)), ai, sleep=sleep).run(COURSE, POINT, JOB, JOB_INFO)
+        self.assertEqual(result["status"], "saved")
+        self.assertEqual(sum(call.args[0] for call in sleep.call_args_list), 300)
+
+    def test_cancellation_and_deadline_interrupt_retry_waits(self):
+        questions = decode_questions_info(work_page(SINGLE))["questions"]
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                client, ai = FakeClient(), Mock()
+                ai.answer.side_effect = AITransientServiceError("暂时不可用")
+                task = runner(client, ai)
+                task.sleep = Mock(side_effect=lambda _: task.cancel_event.set())
+                def check():
+                    if expired and task.cancel_event.is_set():
+                        raise WorkUnavailable("剩余时间已用完")
+
+                checked = Mock(side_effect=check)
+                if expired:
+                    with self.assertRaisesRegex(WorkUnavailable, "剩余时间"):
+                        task._answer_all("测试", questions, check=checked)
+                else:
+                    self.assertEqual(task._answer_all("测试", questions, check=checked), ({}, {}))
+                ai.answer.assert_called_once()
+                task.sleep.assert_called_once_with(0.25)
+                self.assertGreater(checked.call_count, 2)
+                self.assertEqual(client.payloads, [])
+
+    def test_cancellation_during_ai_prevents_encoding_and_saving(self):
+        for guess in (False, True):
+            with self.subTest(guess=guess):
+                client, ai = FakeClient(work_page(SINGLE)), Mock()
+                task = runner(client, ai)
+
+                def answer(*args, **kwargs):
+                    if guess and not kwargs.get("guess"):
+                        return {"answer": None}
+                    task.cancel_event.set()
+                    return {"answer": "B"}
+
+                ai.answer.side_effect = answer
+                with patch("ChaoxingMain.exercise.encode_answer", wraps=encode_answer) as encode:
+                    result = task.run(COURSE, POINT, JOB, JOB_INFO)
+                self.assertEqual(result["status"], "cancelled")
+                self.assertEqual(encode.call_count, int(guess))
+                self.assertEqual(client.payloads, [])
+
+    def test_guess_call_can_retry_a_transient_service_error(self):
+        client, ai = FakeClient(work_page(SINGLE)), Mock()
+        ai.answer.side_effect = [{"answer": None}, AITransientServiceError("稍后"), {"answer": "B"}]
+        result = runner(client, ai).run(COURSE, POINT, JOB, JOB_INFO)
+        self.assertEqual(result["status"], "saved")
+        self.assertEqual([call.kwargs.get("guess", False) for call in ai.answer.call_args_list], [False, True, True])
+
     def test_submits_answered_paper(self):
         client, ai = FakeClient(work_page(SINGLE, MULTIPLE, JUDGEMENT, COMPLETION, SHORTANSWER)), FakeAI()
         result = runner(client, ai, auto_submit=True).run(COURSE, POINT, JOB, JOB_INFO)
@@ -196,7 +363,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(client.payloads[0]["pyFlag"], "1")
         self.assertEqual(client.payloads[0]["answerq2"], "")
 
-    def test_saves_on_exact_threshold_submits(self):
+    def test_submits_at_coverage_threshold(self):
         page = work_page(SINGLE, MULTIPLE, JUDGEMENT, COMPLETION, SHORTANSWER)
         answers = dict(ANSWERS, **{"谈谈你的理解": AIResponseError("超时")})
         client = FakeClient(page)
@@ -321,7 +488,7 @@ class ExistingAnswersTest(unittest.TestCase):
         for key, value in {"answers": "B", "answerm": "BC", "answerj": "false", "answerf": "人工填空",
                            "answert": "  人工\n简答 & 内容  ", "answerq1": "B", "answerq2": ""}.items():
             self.assertEqual(payload[key], value)
-        self.assertEqual([q["title"] for q in ai.asked], ["1+1=?", "哪些是偶数？"])
+        self.assertEqual([q["title"] for q in ai.asked], ["1+1=?"] + ["哪些是偶数？"] * 3)
         self.assertEqual(payload["pyFlag"], "1")
 
     def test_unchecked_options_are_empty_and_never_mistaken_for_existing_answers(self):

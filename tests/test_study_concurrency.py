@@ -12,6 +12,8 @@ from ZYKMoocMain.main import ZYKMoocHandler
 from base.api_client import BaseAPIClient
 from base.auth import AuthenticationExpired
 from base.util import get_mp3_duration
+from base.study import run_resources
+from reporting import Reporter
 
 
 class StudyTransport:
@@ -101,6 +103,56 @@ class StudyAPI:
 
 
 class StudyConcurrencyTests(unittest.TestCase):
+    def test_ordinary_resource_exception_continues_with_both_worker_counts(self):
+        for workers in (1, 2):
+            events = []
+            handler = Mock(max_workers=workers, cancel_event=threading.Event(), progress=Reporter(events.append),
+                           _course_failed=False, _course_processed=False, study_record_list=[])
+            handler.client.clone.side_effect = lambda: Mock()
+
+            def handle(node, *args):
+                if node['id'] == 'bad':
+                    raise ValueError('broken resource')
+                return 'success'
+
+            handler.handle_resource = handle
+            run_resources(handler, [({'id': 'bad'},), ({'id': 'good'},)])
+            self.assertTrue(handler._course_failed)
+            self.assertTrue(handler._course_processed)
+            self.assertFalse(handler.cancel_event.is_set())
+            self.assertCountEqual([event.status for event in events if event.kind == 'unit' and event.status != 'running'],
+                                  ['failed', 'done'])
+
+    def test_mooc_blocked_errors_are_retained_without_escaping_constructor(self):
+        from base.api_client import RequestRateLimited
+        for error in (AuthenticationExpired('expired'), RequestRateLimited('limited')):
+            client = Mock()
+            client.my_course_list.side_effect = error
+            events = []
+            handler = AIMoocHandler(client=client, on_progress=events.append)
+            self.assertIs(handler.blocked, error)
+            self.assertEqual(events[-1].status, 'waiting' if isinstance(error, RequestRateLimited) else 'error')
+
+    def test_mooc_null_course_name_and_resource_metadata(self):
+        client = Mock()
+        client.study_record.return_value = {'code': 200}
+        with patch('AIMoocMain.main.AIMoocHandler.process_course') as process:
+            handler = AIMoocHandler(client=client, jump_content='#skip', course_rows=[{'courseName': None}])
+        process.assert_called_once()
+        for content in ('[]', 'null', '"text"'):
+            self.assertEqual(handler.handle_resource({'id': 'bad', 'fileUrl': content}, 'p'), 'error')
+        client.study_record.assert_not_called()
+        for kind, content in (('audio', '{}'), ('pdf', '{"url":"u","has_txt_file":true,"page_count":null}'),
+                              ('pdf', '{"url":"u","has_txt_file":true,"page_count":0}')):
+            with patch('AIMoocMain.main.get_mp3_duration', return_value=None), patch('AIMoocMain.main.time.sleep'):
+                self.assertEqual(handler.handle_resource({'id': 'ok', 'fileType': kind, 'fileUrl': content}, 'p'), 'success')
+            self.assertGreater(client.study_record.call_args.args[3], 0)
+        client.study_record.reset_mock()
+        with patch('AIMoocMain.main.time.sleep', side_effect=lambda delay: handler.cancel_event.set()) as sleep:
+            self.assertEqual(handler.handle_resource({'id': 'cancel'}, 'p'), 'cancelled')
+        self.assertLessEqual(sleep.call_args.args[0], 0.1)
+        client.study_record.assert_not_called()
+
     def run_study(self, cls, transport, workers=None, courses=('one',), **kwargs):
         events = []
         main_thread = threading.get_ident()

@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 
 from AIMoocMain.export_questions import clean_html_text
-from ai.client import GUESS_RULE, AIError, AITransientServiceError
+from ai.client import GUESS_RULE, AIError, AIResponseError, AITransientServiceError
+from base.concurrency import INTERACTIVE_WORKERS
 from base.auth import AuthenticationExpired, PlatformUnavailable
 from MoocMain.log import Logger
 from reporting import Reporter, child_thread_name
@@ -159,6 +160,8 @@ def encode(prepared, answer, *, fill_sep):
     invalid = ValueError("AI 返回的答案格式不符")
     kind = prepared["kind"]
     ids = prepared["ids"]
+    if kind in OPTION_TYPES:
+        answer = _option_labels(kind, answer)
     if kind in (1, 14):
         if not isinstance(answer, str) or answer not in ids:
             raise invalid
@@ -181,6 +184,12 @@ def encode(prepared, answer, *, fill_sep):
 def _answer_texts(prepared, answer):
     """Option labels or blank texts from an AI answer, or None when malformed."""
     kind = prepared["kind"]
+    try:
+        encode(prepared, answer, fill_sep=FILL_HOMEWORK)
+    except ValueError:
+        return None
+    if kind in OPTION_TYPES:
+        answer = _option_labels(kind, answer)
     options = {option["label"]: option["text"]
                for option in prepared["public"].get("options") or []}
     if kind in (1, 14):
@@ -202,6 +211,17 @@ def _answer_texts(prepared, answer):
             return None
         return [text.strip() for text in blanks]
     return None
+
+
+def _option_labels(kind, answer):
+    if kind == 2 and isinstance(answer, str):
+        stripped = answer.strip()
+        answer = list(stripped) if re.fullmatch(r"[A-Za-z]+", stripped) else [
+            part for part in re.split(r"[,，、\s]+", stripped) if part]
+    if isinstance(answer, list):
+        return [label.strip().rstrip(".、．)").strip().upper() if isinstance(label, str) else label
+                for label in answer]
+    return answer.strip().rstrip(".、．)").strip().upper() if isinstance(answer, str) else answer
 
 
 def _labels_for_texts(prepared, texts):
@@ -722,6 +742,9 @@ class ZHSAnswerRunner:
                     else:
                         if fetched:
                             self.sleep(self.rng.uniform(0.5, 1))
+                        if self.cancel_event.is_set():
+                            raise KeyboardInterrupt
+                        self._raise_heartbeat_error()
                         raw = self.client.exam_question(
                             test_id, paper_id, entry["questionId"], entry["version"])
                         fetched = True
@@ -749,6 +772,9 @@ class ZHSAnswerRunner:
                     if save_one is not None:
                         if saved_any:
                             self.sleep(self.rng.uniform(1, 2))
+                        if self.cancel_event.is_set():
+                            raise KeyboardInterrupt
+                        self._raise_heartbeat_error()
                         save_one(entry, prepared, answers[index - 1])
                         saved_any = True
                     else:
@@ -756,6 +782,9 @@ class ZHSAnswerRunner:
                         if len(batch) >= self.batch_size:
                             if saved_any:
                                 self.sleep(self.rng.uniform(1, 2))
+                            if self.cancel_event.is_set():
+                                raise KeyboardInterrupt
+                            self._raise_heartbeat_error()
                             flush(batch)
                             batch = []
                             saved_any = True
@@ -767,6 +796,9 @@ class ZHSAnswerRunner:
                 try:
                     if saved_any:
                         self.sleep(self.rng.uniform(1, 2))
+                    if self.cancel_event.is_set():
+                        raise KeyboardInterrupt
+                    self._raise_heartbeat_error()
                     flush(batch)
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
@@ -778,6 +810,9 @@ class ZHSAnswerRunner:
                 result = self._result(name, "preview", "答案已保存，未交卷")
             else:
                 try:
+                    if self.cancel_event.is_set():
+                        raise KeyboardInterrupt
+                    self._raise_heartbeat_error()
                     outcome = submit()
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
@@ -901,7 +936,12 @@ class ZHSAnswerRunner:
             # 第一次没给出可用答案（没把握答了 null，或格式不对），后两次要它必须给出最可能的答案。
             if attempt == 1:
                 public = dict(public, context="\n".join(filter(None, [public.get("context"), GUESS_RULE])))
-            answer = self._ask(public, images).get("answer")
+            try:
+                answer = self._ask(public, images, stop=stop).get("answer")
+            except AIResponseError as exc:
+                if not getattr(exc, "retryable", False) or attempt == 2:
+                    raise
+                continue
             try:
                 encoded = encode(prepared, answer, fill_sep=fill_sep)
             except ValueError:
@@ -932,17 +972,29 @@ class ZHSAnswerRunner:
             logger.warning("读取本机答案记忆失败：%s", exc)
             return []
 
-    def _ask(self, public, images=None):
+    def _ask(self, public, images=None, *, stop=None):
         attempts = 0
         while True:
+            if self.cancel_event.is_set():
+                raise KeyboardInterrupt
+            if stop is not None and stop.is_set():
+                raise _Skipped()
             try:
                 reply = (self.ai_client.answer(public, images=images) if images
                          else self.ai_client.answer(public))
-            except AITransientServiceError:
+            except AITransientServiceError as exc:
                 if attempts >= 2:
                     raise
                 attempts += 1
-                self.sleep(2)
+                delay = min(max(getattr(exc, "retry_after", 0) or 0, attempts + 1, 2), 300)
+                while delay > 0:
+                    if self.cancel_event.is_set():
+                        raise KeyboardInterrupt
+                    if stop is not None and stop.is_set():
+                        raise _Skipped()
+                    pause = min(delay, 0.25)
+                    self.sleep(pause)
+                    delay -= pause
                 continue
             if not isinstance(reply, dict):
                 raise ValueError("AI 返回的答案格式不符")
@@ -1130,11 +1182,15 @@ def catalog_ai(client, course):
 
     try:
         basic = client.ai_course_basic(course_id, class_id)
-        for point in _knowledge_points(basic):
+        points = list(_knowledge_points(basic))
+        with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
+            homework = [pool.submit(client.ai_homework_info, course_id, class_id, point.get("knowledgeId"))
+                        for point in points]
+        for point, future in zip(points, homework):
             knowledge_id = point.get("knowledgeId")
             knowledge_name = point.get("knowledgeName") or point.get("name") or "知识点"
             try:
-                info = client.ai_homework_info(course_id, class_id, knowledge_id)
+                info = future.result()
             except (CaptchaRequired, AuthenticationExpired):
                 raise
             except Exception as exc:

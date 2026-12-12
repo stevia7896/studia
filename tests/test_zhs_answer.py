@@ -3,11 +3,11 @@ import threading
 import unittest
 
 from AIMoocMain.export_questions import paper_exam_id
-from ai.client import AIError, AITransientServiceError
-from base.auth import PlatformUnavailable
+from ai.client import AIError, AIResponseError, AITransientServiceError
+from base.auth import AuthenticationExpired, PlatformUnavailable
 from course_flow import task_identity
 from unittest.mock import Mock
-from ZHSMain.answer import ZHSAnswerRunner, catalog, download_images, encode, prepare
+from ZHSMain.answer import ZHSAnswerRunner, _answer_texts, catalog, download_images, encode, prepare
 from ZHSMain.api import CaptchaRequired
 
 
@@ -175,6 +175,21 @@ def runner(client, ai, auto_submit=True, **kwargs):
 
 
 class PrepareTest(unittest.TestCase):
+    def test_option_normalization_keeps_encoding_and_memory_texts_consistent(self):
+        multiple = prepare(raw_question(1, kind=2))
+        for answer in ('AB', 'ab', ' A,B ', 'a b', 'A、B', 'A、B、', [' a. ', 'b、'], ['A．', ' B) ']):
+            self.assertEqual(encode(multiple, answer, fill_sep='|'), [101, 102])
+            self.assertEqual(_answer_texts(multiple, answer), ['1', '2'])
+        for answer in ('AA', 'AC', [], ['A', ' a. '], '', '、', ['']):
+            with self.assertRaises(ValueError):
+                encode(multiple, answer, fill_sep='|')
+            self.assertIsNone(_answer_texts(multiple, answer))
+        single = prepare(raw_question(1))
+        self.assertEqual(encode(single, ' b) ', fill_sep='|'), [102])
+        for answer in ('AB', 'A B', ['A']):
+            with self.assertRaises(ValueError):
+                encode(single, answer, fill_sep='|')
+
     def test_image_urls_are_kept_for_the_model(self):
         raw = raw_question(1, content='概率为<img src="https://oss.example/p/q.png">',
                            options=[{"id": 1, "content": '<img src="https://oss.example/p/a.png?x=1">'},
@@ -291,6 +306,68 @@ class ConcurrencyTest(unittest.TestCase):
 
 
 class PacingTest(unittest.TestCase):
+    def test_cancel_or_heartbeat_error_during_pacing_prevents_next_platform_request(self):
+        for boundary in ('fetch', 'save_one', 'flush', 'final_flush'):
+            for heartbeat_error in (False, True):
+                with self.subTest(boundary=boundary, heartbeat_error=heartbeat_error):
+                    cancel = threading.Event()
+                    client = Mock()
+                    work = runner(client, FakeAI(['B', 'B', 'B']), cancel_event=cancel)
+                    sheet = [{'questionId': index, 'version': 1} for index in range(3)]
+                    reads, writes = [], []
+                    client.exam_question.side_effect = lambda *args: (reads.append(args), raw_question(args[2]))[1]
+
+                    def sleep(delay):
+                        if heartbeat_error:
+                            work._raise_heartbeat_error = Mock(side_effect=AuthenticationExpired('heartbeat'))
+                        else:
+                            cancel.set()
+
+                    work.sleep = sleep
+                    def fetch_shared(entry):
+                        raw = raw_question(entry['questionId'])
+                        return {'eid': raw['id'], 'name': raw['content'], 'questionType': raw['questionType'],
+                                'questionOptions': raw['optionVos']}
+
+                    fetch = None if boundary == 'fetch' else fetch_shared
+                    save_one = (lambda *args: writes.append(args)) if boundary == 'save_one' else None
+                    work.batch_size = 2 if boundary == 'final_flush' else 1
+                    with self.assertRaises(AuthenticationExpired if heartbeat_error else KeyboardInterrupt):
+                        work._run('paper', 1, 2, sheet, fill_sep='|', heartbeat=False,
+                                  fetch=fetch, save_one=save_one, flush=lambda batch: writes.append(list(batch)),
+                                  item_of=lambda entry, prepared, answer: answer)
+                    self.assertEqual(len(reads), 1 if boundary == 'fetch' else 0)
+                    self.assertEqual(len(writes), 0 if boundary == 'fetch' else 1)
+
+    def test_ai_response_errors_retry_and_transient_backoff_obeys_retry_after(self):
+        ai = FakeAI([AIResponseError('malformed'), 'B'])
+        work = runner(Mock(), ai)
+        self.assertEqual(work._solve(prepare(raw_question(1)), '|', threading.Event()), [102])
+        self.assertEqual(len(ai.asked), 2)
+        error = AITransientServiceError('busy')
+        error.retry_after = 900
+        ai = FakeAI([error, 'B'])
+        sleeps = []
+        work = runner(Mock(), ai, sleep=sleeps.append)
+        self.assertEqual(work._solve(prepare(raw_question(1)), '|', threading.Event()), [102])
+        self.assertEqual(sum(sleeps), 300)
+        self.assertTrue(all(delay <= 0.25 for delay in sleeps))
+
+    def test_transient_retry_notices_cancellation_and_peer_failure(self):
+        for external in (True, False):
+            cancel, stop = threading.Event(), threading.Event()
+            ai = FakeAI([AITransientServiceError('busy'), 'B'])
+            work = runner(Mock(), ai, cancel_event=cancel,
+                          sleep=lambda delay: (cancel if external else stop).set())
+            if external:
+                with self.assertRaises(KeyboardInterrupt):
+                    work._solve(prepare(raw_question(1)), '|', stop)
+            else:
+                from ZHSMain.answer import _Skipped
+                with self.assertRaises(_Skipped):
+                    work._solve(prepare(raw_question(1)), '|', stop)
+            self.assertEqual(len(ai.asked), 1)
+
     def test_fetch_and_save_sleeps(self):
         questions, sheet = numbered_questions(4)
         client = FakeClient(questions, sheet=sheet)
@@ -432,6 +509,25 @@ class ExamFlowTest(unittest.TestCase):
 
 
 class CatalogTest(unittest.TestCase):
+    def test_homework_reads_overlap_and_keep_knowledge_order(self):
+        client = self.make_client()
+        barrier = threading.Barrier(2)
+
+        def info(course_id, class_id, knowledge_id):
+            barrier.wait(timeout=1)
+            return {'examTestId': knowledge_id, 'paperId': knowledge_id}
+
+        client.ai_homework_info = info
+        entries = catalog(client, COURSE)
+        self.assertEqual([item['zhs']['knowledgeId'] for _, item, kind in entries if kind == 1], [1, 2])
+
+    def test_homework_read_authentication_and_captcha_failures_propagate(self):
+        for error in (AuthenticationExpired('expired'), CaptchaRequired('captcha')):
+            client = self.make_client()
+            client.ai_homework_info = Mock(side_effect=error)
+            with self.assertRaises(type(error)):
+                catalog(client, COURSE)
+
     def make_client(self):
         class CatalogClient:
             def __init__(self):

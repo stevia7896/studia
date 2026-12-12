@@ -430,7 +430,7 @@ def _choice_list(div_tag, decoder=None):
 
 
 def _image_marker(node):
-    return '<img src="%s">' % escape(node.get("src") or node.get("data-src") or "", quote=True)
+    return '<img src="%s">' % escape(node.get("src") or node.get("data-src") or node.get("data-original") or "", quote=True)
 
 
 def _choice_label(index, text):

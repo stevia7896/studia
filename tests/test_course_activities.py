@@ -10,7 +10,7 @@ from app import Application
 
 from AIMoocMain.activities import CourseActivities, discussion_open
 from AIMoocMain.main import AIMoocHandler
-from ai.client import AIError, AIServiceError
+from ai.client import AIError, AIResponseError, AIServiceError, AITransientServiceError
 from base.auth import AuthenticationExpired
 from base.api_client import RequestRateLimited
 
@@ -84,6 +84,32 @@ class ActivityClient:
 
 
 class ActivityTests(unittest.TestCase):
+    def test_generation_retries_only_retryable_ai_errors_with_bounded_wait(self):
+        for error_type in (AIResponseError, AITransientServiceError):
+            error = error_type('temporary')
+            error.retry_after = 900
+            ai = FakeAI([error, error, '答案'])
+            activities = CourseActivities(ActivityClient(), ai)
+            with patch.object(activities.cancel_event, 'wait', return_value=False) as wait:
+                self.assertEqual(activities._generate('题', '内容', 20), '答案')
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [300, 300])
+            self.assertEqual(len(ai.questions), 3)
+            self.assertFalse(activities.cancel_event.is_set())
+
+    def test_exhausted_service_retries_stop_and_cancel_wait_starts_no_new_request(self):
+        ai = FakeAI([AITransientServiceError('down')] * 3)
+        activities = CourseActivities(ActivityClient(), ai)
+        with patch.object(activities.cancel_event, 'wait', return_value=False):
+            with self.assertRaises(AITransientServiceError):
+                activities._generate('题', '', 20)
+        self.assertTrue(activities.cancel_event.is_set())
+        self.assertEqual(len(ai.questions), 3)
+        activities = CourseActivities(ActivityClient(), FakeAI([AIResponseError('bad'), '答案']))
+        with patch.object(activities.cancel_event, 'wait', return_value=True):
+            with self.assertRaises(KeyboardInterrupt):
+                activities._generate('题', '', 20)
+        self.assertEqual(len(activities.ai.questions), 1)
+
     def run_course(self, client=None, ai=None, cancel=None):
         return CourseActivities(client or ActivityClient(), ai or FakeAI(),
                                 cancel_event=cancel).run_course(COURSE)

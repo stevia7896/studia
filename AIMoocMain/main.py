@@ -52,6 +52,7 @@ class AIMoocHandler:
         # 跳过课程列表
         self.max_workers = validate_workers(max_workers)
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self.blocked = None
         self.jump_list = []
         # 已完成的课程id列表
         self.study_record_list = []
@@ -92,9 +93,9 @@ class AIMoocHandler:
             for course in course_rows:
                 if self.cancel_event.is_set():
                     break
-                course_name = course.get("courseName", "未知课程")
+                course_name = course.get("courseName") or "未知课程"
                 self.progress.resources(f"{course_name} · 正在读取资源目录", 0)
-                if any(s in course.get("courseName") for s in self.jump_list):
+                if any(s in course_name for s in self.jump_list):
                     self.progress.result(course_name, "skipped")
                     continue
                 self._course_failed = False
@@ -104,6 +105,12 @@ class AIMoocHandler:
                 status = "error" if self._course_failed else "success" if self._course_processed else "skipped"
                 self.progress.result(course_name, status)
 
+        except (AuthenticationExpired, RequestRateLimited) as e:
+            self.blocked = e
+            self.cancel_event.set()
+            self.logging.error("获取课程失败: %s", e)
+            self.progress.result("读取或处理课程", "waiting" if isinstance(e, RequestRateLimited) else "error")
+            return
         except Exception as e:
             self.logging.error(f"获取课程失败: {e}")
             self.progress.result("读取或处理课程", "error")
@@ -210,14 +217,15 @@ class AIMoocHandler:
             # 默认学习总数
             total_num = random.randint(1, 10)
             url_short = None
-            course_content = node.get("fileUrl", "")
-            if course_content and course_content.strip() != "":
-                course_content = json.loads(course_content)
-                url_short = course_content.get("url")
+            course_content = json.loads(node["fileUrl"]) if node.get("fileUrl") else {}
+            if not isinstance(course_content, dict):
+                raise ValueError("资源 fileUrl 格式异常")
+            url_short = course_content.get("url")
             # mp3 时长接口无法查询，本地获取
             if file_type == "audio":
                 mp3_duration = get_mp3_duration(course_content.get("ossOriUrl"))
-                total_num = int(mp3_duration)
+                if mp3_duration and mp3_duration > 0:
+                    total_num = max(1, int(mp3_duration))
             elif file_type == "ppt":
                 total_num = random.randint(1, 10)
             elif file_type == "img":
@@ -232,7 +240,11 @@ class AIMoocHandler:
                 if file_status_args_duration:
                     total_num = parse_duration(file_status_args_duration)
                 elif file_status_args_has_txt_file:
-                    total_num = course_content.get("page_count")
+                    page_count = course_content.get("page_count")
+                    if page_count and int(page_count) > 0:
+                        total_num = int(page_count)
+
+            total_num = max(1, total_num)
 
             course_info_id = node.get("courseInfoId")
             study_time = total_num
@@ -243,7 +255,10 @@ class AIMoocHandler:
                 f"{prefix}  学习数: {total_num}，等待 {wait_time} 秒..."
             )
 
-            time.sleep(wait_time)
+            while wait_time > 0 and not self.cancel_event.is_set():
+                pause = min(wait_time, 0.1)
+                time.sleep(pause)
+                wait_time -= pause
             if self.cancel_event.is_set():
                 self._course_failed = True
                 return "cancelled"

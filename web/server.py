@@ -30,6 +30,7 @@ from AIMoocMain.main import AIMoocHandler, course_units as mooc_units
 from ai.client import AIClient, AIConfig, AIError, AIServiceError
 from ai.runner import AnswerRunner
 from base.concurrency import INTERACTIVE_WORKERS
+from base.api_client import RequestRateLimited
 from base.auth import AuthenticationExpired, PlatformUnavailable
 from base.quiet_hours import CHECKPOINTS, QUIET_MESSAGE, quiet_hours
 from ChaoxingMain.api import ChaoxingApi, ChaoxingError, LoginError, WorkUnavailable
@@ -1184,7 +1185,15 @@ class Studia:
 
     def _study(self, platform, row, minutes, job):
         spec = platform.spec
-        kwargs = {"client": self.client(platform), "course_rows": [row], "on_progress": self.progress_of(job),
+        failed = False
+        progress = self.progress_of(job)
+
+        def on_progress(event):
+            nonlocal failed
+            failed |= event.kind == "result" and event.status == "error"
+            progress(event)
+
+        kwargs = {"client": self.client(platform), "course_rows": [row], "on_progress": on_progress,
                   "cancel_event": job["cancel"], "max_workers": self.store.concurrency()["study"]}
         if job.get("kind") == "meeting":
             handler = MeetingHandler(**kwargs)
@@ -1209,7 +1218,11 @@ class Studia:
         try:
             blocked = getattr(spec["handler"](**kwargs), "blocked", None)
             if blocked is not None:
+                if isinstance(blocked, RequestRateLimited):
+                    raise NeedsRetry(str(blocked))
                 raise blocked
+            if failed and not job["cancel"].is_set():
+                raise RuntimeError("今日复习未完成，请查看日志后重试" if minutes else "部分章节或资源学习失败，请查看日志后重试")
         finally:
             if ai is not None:
                 ai.session.close()
@@ -1244,7 +1257,7 @@ class Studia:
                 run_paper, unit = runner.run_paper, "场考试"
             elif platform.id == "cx":
                 runner = ChaoxingExerciseRunner(self.client(platform), ai, auto_submit=auto_submit,
-                                                on_progress=on_progress, cancel_event=cancel)
+                                                on_progress=on_progress, cancel_event=cancel, max_workers=workers)
                 unit = "份作业"
 
                 def run_paper(course, item, category):
@@ -1259,10 +1272,12 @@ class Studia:
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
                 runner = AnswerRunner(ExamAPI(self.client(platform)), ai, output_dir=self.reports_dir,
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
+                                      cancel_event=cancel,
                                       memory=self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json"))
                 run_paper, unit = runner.run_paper, "份试卷"
             self.progress_event(job, "begin", job.get("title", "AI 答题"), total=len(selected), unit=unit)
             done = 0
+            failed = 0
             for course, item, category in selected:
                 if cancel.is_set():
                     break
@@ -1282,6 +1297,7 @@ class Studia:
                 except ExamError as exc:
                     result = {"status": "error", "message": str(exc), "stop_queue": isinstance(exc, ExamServiceError)}
                 status = result["status"]
+                failed += status in ("error", "ai_error", "needs_review", "submission_unknown")
                 if platform.id == "cx" and job.get("kind") == "answer" and status == "submitted":
                     self._remember_cx_submitted(self.client(platform), item["jobid"])
                 if status == "ai_error":
@@ -1291,13 +1307,18 @@ class Studia:
                     self.publish({"type": "log", "text": f"{name}：{result['message']}", "job": job["id"],
                                   "level": "error" if status in ("error", "ai_error") else ""})
                 if job.get("kind") == "exam":
+                    if auto_submit and status == "saved" and not cancel.is_set():
+                        raise NeedsRetry(result.get("message") or "考试仅保存未交卷，请到学习通核对")
                     if status not in ("submitted", "saved") and not cancel.is_set():
                         raise NeedsRetry(result.get("message") or "考试未完成，请到学习通核对")
                     return result.get("message") or STATUS_TEXT.get(status, status)
                 done += status in ("submitted", "saved", "preview")
                 if result.get("stop_queue") or status in ("ai_error", "submission_unknown", "submitting", "paused"):
                     break
-            return "处理完成 %d/%d %s" % (done, len(selected), unit)
+            summary = "处理完成 %d/%d %s" % (done, len(selected), unit)
+            if failed and not cancel.is_set():
+                summary += "（%d %s未完成）" % (failed, unit)
+            return summary
         finally:
             ai.session.close()
 
@@ -1653,7 +1674,7 @@ class _EventLogHandler(logging.Handler):
 
 
 STATUS_TEXT = {"success": "完成", "skipped": "跳过", "error": "出错", "submitted": "已交卷", "saved": "已保存答案", "preview": "已生成答案", "paused": "已暂停",
-               "ai_error": "AI 出错", "submission_unknown": "交卷结果未知", "waiting": "等你操作"}
+               "ai_error": "AI 出错", "submission_unknown": "交卷结果未知", "waiting": "等你操作", "cancelled": "已停止"}
 
 
 STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知"}

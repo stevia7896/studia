@@ -1230,6 +1230,8 @@ function renderCourse(p, c, tab, full = false) {
   const exam = tab === "exam", pk = key(p.id, c.id, exam);
   const papers = state.papers[pk];
   const answerOpen = (state.papers[k] || []).filter(canBulkSelectPaper).length;
+  const exams = state.papers[key(p.id, c.id, true)];
+  const examOpen = (exams || []).filter(canBulkSelectPaper).length;
   const answerBlock = blocker(p.id, c.id, "answer");
   const head = `
     <section class="hero">
@@ -1249,7 +1251,7 @@ function renderCourse(p, c, tab, full = false) {
     <div class="tabs seg" role="tablist">
       ${p.features.study ? `<button class="tab" role="tab" aria-selected="${tab === "study"}" data-go="#/course/${p.id}/${c.id}">学习</button>` : ""}
       <button class="tab" role="tab" aria-selected="${tab === "answer"}" data-go="#/course/${p.id}/${c.id}/answer">答题${answerOpen ? `<span class="n">${answerOpen}</span>` : ""}</button>
-      ${p.features.exam ? `<button class="tab" role="tab" aria-selected="${exam}" data-go="#/course/${p.id}/${c.id}/exam">考试</button>` : ""}
+      ${p.features.exam ? `<button class="tab" role="tab" aria-selected="${exam}" data-go="#/course/${p.id}/${c.id}/exam">考试${examOpen ? `<span class="n">${examOpen}</span>` : ""}</button>` : ""}
       ${c.features?.qa ? `<button class="tab" role="tab" aria-selected="${tab === "qa"}" data-go="#/course/${p.id}/${c.id}/qa">问答区</button>` : ""}
     </div>`;
   let body;
@@ -1537,7 +1539,7 @@ async function stopJob(id) {
   try { await api("/api/jobs/stop", { method: "POST", body: { id } }); toast("正在停止…"); } catch (error) { toast(error.message); }
 }
 
-const STATUS = { success: "完成", skipped: "跳过", error: "出错", submitted: "已交卷", saved: "已保存答案", preview: "已生成答案", paused: "已暂停", ai_error: "AI 出错", submission_unknown: "交卷结果未知", waiting: "等你操作" };
+const STATUS = { success: "完成", skipped: "跳过", cancelled: "已停止", error: "出错", submitted: "已交卷", saved: "已保存答案", preview: "已生成答案", paused: "已暂停", ai_error: "AI 出错", submission_unknown: "交卷结果未知", waiting: "等你操作" };
 function pushLine(run, text, level = "", done = false) {
   run.lines.unshift({ text, level, done, time: new Date().toTimeString().slice(0, 5), at: Date.now() });
   run.lines.length = Math.min(run.lines.length, 200);
@@ -1843,8 +1845,8 @@ function paintFinder() {
     .filter(([, , label]) => match(label)).map(([hash, icon, label]) => ({ hash, icon, label, meta: "页面" }));
   const courses = state.platforms.flatMap((p) => (state.courses[p.id] || []).filter((c) => match(c.name))
     .map((c) => ({ hash: `#/course/${p.id}/${c.id}`, icon: ring(c.progress, COLOR[p.id]), label: c.name, meta: `${p.short} 课程` })));
-  const papers = q ? state.platforms.flatMap((p) => (state.courses[p.id] || []).flatMap((c) => (state.papers[key(p.id, c.id)] || [])
-    .filter((x) => match(x.name)).map((x) => ({ hash: `#/course/${p.id}/${c.id}/answer`, icon: `<span class="stamp ${STAMP[x.category] || ""}">${esc((x.category || "作")[0])}</span>`, label: x.name, meta: c.name })))).slice(0, 8) : [];
+  const papers = q ? state.platforms.flatMap((p) => (state.courses[p.id] || []).flatMap((c) => [false, true].flatMap((exam) => (state.papers[key(p.id, c.id, exam)] || [])
+    .filter((x) => match(x.name)).map((x) => ({ hash: `#/course/${p.id}/${c.id}/${exam ? "exam" : "answer"}`, icon: `<span class="stamp ${STAMP[x.category] || ""}">${esc((x.category || "作")[0])}</span>`, label: x.name, meta: c.name }))))).slice(0, 8) : [];
   finderItems = [...courses, ...pages, ...papers];
   finderIndex = Math.min(finderIndex, Math.max(0, finderItems.length - 1));
   let i = 0;

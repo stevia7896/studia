@@ -1,12 +1,14 @@
 import random
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from base.auth import AuthenticationExpired
 from reporting import ProgressEvent
 from ZHSMain.api import CaptchaRequired, StudyTimeLimit, ZHSApiError
 from ZHSMain.main import ZHSHandler, course_units
+from reporting import Reporter
+from base.auth import PlatformUnavailable
 
 EV_KEY = "zzpttjd"
 
@@ -186,6 +188,40 @@ def two_video_course():
 
 
 class SharedStudyTest(unittest.TestCase):
+    def test_shared_playback_emits_initial_detail_and_backs_off_failed_final_reports(self):
+        client = FakeClient()
+        client.videos = two_video_course()
+        client.videos['videoChapterDtos'][0]['videoLessons'] = client.videos['videoChapterDtos'][0]['videoLessons'][:1]
+        client.videos['videoChapterDtos'][0]['videoLessons'][0]['videoSec'] = 1
+        clock, reports, events = [0], [], []
+        original = client.shared_save_progress
+
+        def save(*args, **kwargs):
+            reports.append(clock[0])
+            if len(reports) in (2, 3):
+                raise PlatformUnavailable('temporary')
+            return original(*args, **kwargs)
+
+        client.shared_save_progress = save
+        ZHSHandler(client=client, course_rows=[shared_row()], on_progress=events.append,
+                   sleep=lambda delay: clock.__setitem__(0, clock[0] + delay), rng=FixedRng())
+        self.assertEqual(reports[:4], [0, 1, 5, 9])
+        self.assertTrue(any(event.kind == 'detail' and '00:00/00:01' in event.name for event in events))
+
+    def test_all_popup_items_are_answered_and_invalid_items_are_skipped(self):
+        client = Mock()
+        client.shared_popup_question.return_value = {'lessonTestQuestionUseInterfaceDtos': [
+            {'testQuestion': {'id': 1, 'questionOptions': [{'id': 11, 'result': 1}]}},
+            {'testQuestion': {'questionId': 2, 'questionOptions': [{'id': 22, 'result': 1}]}},
+            {'testQuestion': {'questionOptions': [{'id': 33, 'result': 1}]}},
+            {'testQuestion': {'id': 4, 'questionOptions': []}},
+        ]}
+        handler = ZHSHandler(client=client, course_rows=[])
+        handler._answer_popup({'cc_course_id': 1, 'recruit_id': 2, 'course': 'course'},
+                              {'lessonId': 1, 'id': 2}, {})
+        self.assertEqual([call.args[0]['testQuestionId'] for call in client.shared_save_popup.call_args_list], [1, 2])
+        self.assertEqual([call.args[0]['answer'] for call in client.shared_save_popup.call_args_list], ['11', '22'])
+
     def test_shared_video_defaults_to_normal_speed_and_only_accelerates_when_enabled(self):
         for options, expected in (({}, 30), ({"speedup": True}, 45)):
             with self.subTest(options=options):
@@ -473,6 +509,59 @@ class RetryTest(unittest.TestCase):
 
 
 class AiStudyTest(unittest.TestCase):
+    def test_cancel_during_preplay_delay_starts_no_resource_write(self):
+        for video in (True, False):
+            cancel = threading.Event()
+            client = FakeClient()
+            client.basic = self.course()
+            client.ai_resources_queue = {1: [[{'studyStatus': 0, 'resourcesDetail': {
+                'resourcesType': 1 if video else 3, 'resourcesDistributeType': 3,
+                'resourcesFileId': 'file', 'resourcesUid': 'uid'}}]]}
+            with self.assertRaises(KeyboardInterrupt):
+                ZHSHandler(client=client, course_rows=[ai_row()], cancel_event=cancel,
+                           sleep=lambda delay: cancel.set(), rng=FixedRng())
+            self.assertNotIn('ai_complete', client.names())
+            self.assertNotIn('ai_report', client.names())
+            self.assertNotIn('ai_video_length', client.names())
+
+    def test_ai_verification_reads_overlap_and_preserve_ready_total_accounting(self):
+        client = FakeClient()
+        client.basic = {'cakeThemeList': [{'knowledgeList': [{'knowledgeId': 1}, {'knowledgeId': 2}]}]}
+        barrier = threading.Barrier(2)
+        counts = {1: 0, 2: 0}
+
+        def resources(course_id, class_id, knowledge_id):
+            counts[knowledge_id] += 1
+            barrier.wait(timeout=1)
+            return [{'studyStatus': 1}] * knowledge_id
+
+        client.ai_resources = resources
+        events = []
+        run(client, [ai_row()], events)
+        self.assertEqual(counts, {1: 2, 2: 2})
+        self.assertEqual([event.status for event in events if event.kind == 'result'], ['success'])
+
+    def test_ai_position_clamps_negative_and_excessive_schedules_and_retry_checks_cancel(self):
+        for schedule in (-50, 150):
+            client = FakeClient()
+            client.ai_lengths = {'file': 4}
+            handler = ZHSHandler(client=client, course_rows=[], sleep=lambda delay: None, rng=FixedRng())
+            clock = iter([0, 2, 4])
+            with patch('ZHSMain.main.time.monotonic', side_effect=lambda: next(clock)):
+                handler.play_ai(1, 2, 3, 'file', schedule)
+            positions = [args['position'] for args in client.args_of('ai_report')]
+            self.assertEqual(positions, [2, 4] if schedule < 0 else [4])
+        cancel = threading.Event()
+        client = FakeClient()
+        client.ai_lengths = {'file': 10}
+        client.ai_report_fail_file = 'file'
+        client.ai_report_fail_times = 1
+        handler = ZHSHandler(client=client, course_rows=[], cancel_event=cancel,
+                             sleep=lambda delay: cancel.set() if delay == 1 else None)
+        with self.assertRaises(KeyboardInterrupt):
+            handler.play_ai(1, 2, 3, 'file', 0)
+        self.assertEqual(len(client.args_of('ai_report')), 1)
+
     def course(self):
         return {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1, "knowledgeName": "k"}]}]}
 

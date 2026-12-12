@@ -698,7 +698,7 @@ class ChaoxingApi:
             return bool(isinstance(data, dict) and data.get("isPassed")), 200
         return False, response.status_code
 
-    def study_video(self, course, job, *, speed=1.0, kind="Video", cancel_event=None, job_info=None):
+    def study_video(self, course, job, *, speed=1.0, kind="Video", cancel_event=None, job_info=None, on_detail=None):
         """完成一个视频/音频任务点，返回 success / skipped / forbidden / error / cancelled。
 
         网页播放器的协议（flutter_chaoxing 的验证记录）：
@@ -707,6 +707,19 @@ class ChaoxingApi:
           期间用 isdrag=0（playing）心跳，最后再用 isdrag=4 收尾；
         - 老师截取的片段（vbegin/vend）以截取结尾为完成位置，enc 里用对应的 clipTime。
         """
+        def wait(delay):
+            if cancel_event is not None and self.sleep is time.sleep:
+                cancel_event.wait(delay)
+            else:
+                self.sleep(delay)
+
+        def detail():
+            if on_detail is not None:
+                mmss = lambda seconds: f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
+                on_detail(f"{course.get('courseName') or course.get('title') or course.get('name') or '课程'} · {name} · {mmss(play_time)}/{mmss(end)}")
+
+        if cancel_event is not None and cancel_event.is_set():
+            return "cancelled"
         info = self.video_info(course, job, job_info, kind)
         if info is None:
             return "error"
@@ -737,7 +750,9 @@ class ChaoxingApi:
         if cancel_event is not None and cancel_event.is_set():
             return "cancelled"
         last_log = play_time
-        last_iter = time.time()
+        last_iter = time.monotonic()
+        last_detail = last_iter
+        detail()
         interval = max(1, info["interval"])
         forbidden = 0
         end_attempts = 0
@@ -751,7 +766,9 @@ class ChaoxingApi:
                         logger.warning("%s：视频进度连续 403，跳过", name)
                         return "forbidden"
                     forbidden += 1
-                    self.sleep(random.uniform(2, 4))
+                    wait(random.uniform(2, 4))
+                    if cancel_event is not None and cancel_event.is_set():
+                        return "cancelled"
                     refreshed = self.video_info(course, job, job_info, kind)
                     if refreshed is not None:
                         info = refreshed
@@ -770,11 +787,14 @@ class ChaoxingApi:
                     passed, state = self.video_report(info, end, 4, kind=kind)  # complete
                     if passed:
                         break
-                    self.sleep(2)
-            now = time.time()
-            play_time = min(end, play_time + (now - last_iter) * speed)
+                    wait(2)
+            now = time.monotonic()
+            play_time = min(end, play_time + min(max(now - last_iter, 0), 5) * speed)
             last_iter = now
-            self.sleep(1)
+            if now - last_detail >= 5 or passed:
+                detail()
+                last_detail = now
+            wait(1)
         logger.info("%s：播放完成", name)
         return "success"
 

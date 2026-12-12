@@ -330,6 +330,63 @@ class WebServerTest(unittest.TestCase):
         self.assertIsNone(self.app.platforms["mooc"].login)
 
 
+class StudyAnswerReportingTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None))
+        self.job = {'id': 'test', 'kind': 'answer', 'cancel': threading.Event()}
+        self.app.ai_config = Mock(return_value=None)
+        self.app._ai = Mock(return_value=Mock())
+        for platform in self.app.platforms.values():
+            platform.client = Mock()
+
+    def test_study_error_events_prevent_false_success_but_empty_mock_handlers_complete(self):
+        platform = self.app.platforms['zhs']
+        for minutes in (0, 5):
+            def handler(**kwargs):
+                kwargs['on_progress'](ProgressEvent('result', 'course', status='error'))
+                return Mock(blocked=None)
+
+            with patch.dict(platform.spec, handler=handler):
+                with self.assertRaisesRegex(RuntimeError, '今日复习未完成' if minutes else '部分章节或资源学习失败'):
+                    self.app._study(platform, {}, minutes, self.job)
+            with patch.dict(platform.spec, handler=lambda **kwargs: Mock(blocked=None)):
+                self.assertEqual(self.app._study(platform, {}, minutes, self.job), '今日复习完成' if minutes else '学习完成')
+        self.job['cancel'].set()
+        with patch.dict(platform.spec, handler=handler):
+            self.app._study(platform, {}, 0, self.job)
+
+    def test_study_rate_limit_is_retryable_and_authentication_still_propagates(self):
+        from base.api_client import RequestRateLimited
+        from base.auth import AuthenticationExpired
+        from web.server import NeedsRetry
+        platform = self.app.platforms['zhs']
+        for error in (RequestRateLimited('limited'), AuthenticationExpired('expired')):
+            with patch.dict(platform.spec, handler=lambda **kwargs: Mock(blocked=error)):
+                with self.assertRaises(NeedsRetry if isinstance(error, RequestRateLimited) else AuthenticationExpired):
+                    self.app._study(platform, {}, 0, self.job)
+
+    def test_answer_summary_counts_only_failed_papers_and_wires_cancellation(self):
+        selected = [({}, {'id': str(index), 'name': str(index)}, 3) for index in range(3)]
+        for statuses, expected in ((['preview'] * 3, '处理完成 3/3 份试卷'),
+                                   (['error', 'needs_review', 'preview'], '处理完成 1/3 份试卷（2 份试卷未完成）'),
+                                   (['submission_unknown'], '处理完成 0/3 份试卷（1 份试卷未完成）')):
+            work = Mock()
+            work.run_paper.side_effect = [{'status': status} for status in statuses]
+            with patch('web.server.AnswerRunner', return_value=work) as factory, patch('web.server.ExamAPI'):
+                self.assertEqual(self.app._answer(self.app.platforms['mooc'], selected, False, self.job), expected)
+            self.assertIs(factory.call_args.kwargs['cancel_event'], self.job['cancel'])
+            self.assertEqual(factory.call_args.kwargs['max_workers'], self.app.store.concurrency()['ai'])
+
+    def test_homework_worker_setting_is_passed_to_chaoxing(self):
+        item = {'name': 'homework', '_point': {}, '_job_info': {}}
+        with patch('web.server.ChaoxingExerciseRunner') as factory:
+            factory.return_value.run.return_value = {'status': 'saved'}
+            self.app._answer(self.app.platforms['cx'], [({}, item, 1)], False, self.job)
+        self.assertEqual(factory.call_args.kwargs['max_workers'], self.app.store.concurrency()['ai'])
+
+
 def setUpModule():
     # Task tests have a daytime clock; curfew boundaries live in test_quiet_hours.py.
     daytime = unittest.mock.patch("web.server.quiet_hours", return_value={"active": False})

@@ -1,9 +1,10 @@
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 from base.auth import AuthenticationExpired
-from ChaoxingMain.api import ChaoxingError
+from ChaoxingMain.api import ChaoxingApi, ChaoxingError
 from ChaoxingMain.study import ChaoxingStudyHandler, RETRY_DELAY
 
 COURSE = {"title": "高等数学", "courseId": "111", "clazzId": "222", "cpi": "333"}
@@ -75,7 +76,7 @@ class FakeClient:
     def empty_page(self, course, point_info):
         self.empty_pages.append(point_info["id"])
 
-    def study_video(self, course, job, *, speed=1.0, kind="Video", cancel_event=None, job_info=None):
+    def study_video(self, course, job, *, speed=1.0, kind="Video", cancel_event=None, job_info=None, on_detail=None):
         with self.lock:
             self.video_calls.append((job["jobid"], kind))
             self.active_tasks += 1
@@ -167,6 +168,64 @@ class RetryTest(unittest.TestCase):
 
 
 class TaskTest(unittest.TestCase):
+    def test_cancelled_video_returns_unit_to_queue_and_receives_detail_callback(self):
+        client = FakeClient([point("1")], {"1": [video("v")]})
+        client.study_video = Mock(return_value="cancelled")
+        _, _, events = run(client.chapters, client=client)
+        self.assertEqual([event.status for event in events if event.kind == "unit"], ["running", "queued"])
+        self.assertTrue(callable(client.study_video.call_args.kwargs["on_detail"]))
+
+    def test_fatal_task_cancels_sibling_before_pool_shutdown(self):
+        cancel = threading.Event()
+        entered = threading.Event()
+        client = FakeClient([point("1")], {"1": [video("wait"), video("fail")]})
+
+        def study(course, job, **kwargs):
+            if job["jobid"] == "wait":
+                entered.set()
+                self.assertTrue(cancel.wait(1))
+                return "cancelled"
+            self.assertTrue(entered.wait(1))
+            raise AuthenticationExpired("expired")
+
+        client.study_video = study
+        with self.assertRaises(AuthenticationExpired):
+            run(client.chapters, client=client, cancel_event=cancel)
+        self.assertTrue(cancel.is_set())
+
+    def test_video_ticks_are_monotonic_capped_and_emit_live_details(self):
+        api = ChaoxingApi.__new__(ChaoxingApi)
+        clock = [0]
+        api.sleep = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + 100))
+        api.video_info = Mock(return_value={"jobid": "v", "duration": 12, "end": 12, "playTime": 0,
+            "vbegin": 0, "fastforward": False, "interval": 1})
+        positions, details = [], []
+
+        def report(info, position, *args, **kwargs):
+            positions.append(position)
+            return position >= 12, 200
+
+        api.video_report = report
+        with patch("ChaoxingMain.api.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("ChaoxingMain.api.time.time", side_effect=AssertionError("wall clock")), \
+                patch("ChaoxingMain.api.logger"):
+            self.assertEqual(api.study_video(COURSE, video("v"), on_detail=details.append), "success")
+        self.assertEqual(positions, [0, 5, 10, 12])
+        self.assertIn("高等数学 · 视频v · 00:00/00:12", details)
+        self.assertIn("高等数学 · 视频v · 00:12/00:12", details)
+        self.assertTrue(api.sleep.called)
+
+    def test_video_default_wait_wakes_on_cancel(self):
+        api = ChaoxingApi.__new__(ChaoxingApi)
+        api.sleep = time.sleep
+        cancel = threading.Event()
+        api.video_info = Mock(return_value={"jobid": "v", "duration": 12, "end": 12, "playTime": 0,
+            "vbegin": 0, "fastforward": False, "interval": 1})
+        api.video_report = Mock(return_value=(False, 200))
+        with patch.object(cancel, "wait", side_effect=lambda delay: cancel.set()) as wait:
+            self.assertEqual(api.study_video(COURSE, video("v"), cancel_event=cancel), "cancelled")
+        wait.assert_called_once_with(1)
+
     def test_finished_chapter_is_skipped(self):
         fake, _, events = run([point("1", finished=True)])
         self.assertEqual(fake.job_calls, [])

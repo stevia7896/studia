@@ -53,8 +53,9 @@ def _resource_worker(handler, args, client):
         if handler.cancel_event.is_set():
             return 'cancelled'
         return worker.handle_resource(*args)
-    except BaseException:
-        handler.cancel_event.set()
+    except BaseException as error:
+        if isinstance(error, (AuthenticationExpired, RequestRateLimited)) or not isinstance(error, Exception):
+            handler.cancel_event.set()
         raise
     finally:
         _close_worker_client(handler, worker.client)
@@ -101,10 +102,13 @@ def run_resources(handler, resources, course_name='课程'):
             try:
                 status = handler.handle_resource(*args)
             except BaseException as error:
-                handler.cancel_event.set()
                 observe(args[0], 'error' if isinstance(error, Exception) else 'cancelled')
-                raise
-            observe(args[0], status)
+                if isinstance(error, (AuthenticationExpired, RequestRateLimited)) or not isinstance(error, Exception):
+                    handler.cancel_event.set()
+                    raise
+                handler.logging.error('处理资源失败: %s', error)
+            else:
+                observe(args[0], status)
         return
 
     pool = ThreadPoolExecutor(max_workers=handler.max_workers, thread_name_prefix=child_thread_name('study'))

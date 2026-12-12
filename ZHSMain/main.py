@@ -439,6 +439,7 @@ class ZHSHandler:
         self.client.shared_courseware(play_id)
         self.log.info("%s · %s：%s（%s）", course, "开始复习" if review else "开始播放",
                       video["name"], self._mmss(end))
+        self.progress.detail(f"{course} · {video['name']} · {self._mmss(state['head'])}/{self._mmss(end)}")
 
         speed = 1.0 if review else self.speed
         interval = 30 + self.rng.randint(-5, 5)
@@ -446,6 +447,7 @@ class ZHSHandler:
         paused_until = 0
         force = False
         failures = 0
+        retry_after = 0
         while True:
             self.sleep(1)
             if self.cancel_event.is_set():
@@ -476,13 +478,14 @@ class ZHSHandler:
                 self._answer_popup(ctx, video, points.pop(0))
                 paused_until = elapsed + 2
                 force = True
-            if elapsed % interval == 0 or finished or force:
+            if elapsed >= retry_after and (elapsed % interval == 0 or finished or force):
                 if report():
                     failures = 0
                     force = False
                     interval = 30 + self.rng.randint(-5, 5)
                 else:
                     failures += 1
+                    retry_after = elapsed + 4
                     if failures >= 5:
                         raise ZHSError("连续 5 次进度上报失败，停止学习")
             if finished and state["last_submit"] >= state["played"] and not force:
@@ -499,22 +502,28 @@ class ZHSHandler:
                 "questionIds": point.get("questionIds"),
             }) or {}
             items = data.get("lessonTestQuestionUseInterfaceDtos") or []
-            test = (items[0] or {}).get("testQuestion") or {} if items else {}
-            answer = ",".join(
-                str(option.get("id"))
-                for option in test.get("questionOptions") or []
-                if str(option.get("result")) == "1"
-            )
-            self.client.shared_save_popup({
-                "courseId": ctx["cc_course_id"],
-                "recruitId": ctx["recruit_id"],
-                "testQuestionId": test.get("questionId", test.get("id")),
-                "isCurrent": "1",
-                "lessonId": video["lessonId"],
-                "lessonVideoId": video["id"],
-                "answer": answer,
-                "testType": 0,
-            })
+            for item in items:
+                if self.cancel_event.is_set():
+                    raise KeyboardInterrupt
+                test = (item or {}).get("testQuestion") or {}
+                question_id = test.get("questionId") or test.get("id")
+                answer = ",".join(
+                    str(option["id"])
+                    for option in test.get("questionOptions") or []
+                    if str(option.get("result")) == "1" and option.get("id") is not None
+                )
+                if not question_id or not answer:
+                    continue
+                self.client.shared_save_popup({
+                    "courseId": ctx["cc_course_id"],
+                    "recruitId": ctx["recruit_id"],
+                    "testQuestionId": question_id,
+                    "isCurrent": "1",
+                    "lessonId": video["lessonId"],
+                    "lessonVideoId": video["id"],
+                    "answer": answer,
+                    "testType": 0,
+                })
             self.log.info("%s · 已回答视频弹题", ctx["course"])
         except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
             raise
@@ -557,6 +566,8 @@ class ZHSHandler:
             else:
                 self.progress.unit(key, name, "running")
                 self.sleep(self.rng.uniform(0.2, 2))
+                if self.cancel_event.is_set():
+                    raise KeyboardInterrupt
                 try:
                     if self._is_video(detail, item):
                         self.play_ai(
@@ -586,10 +597,12 @@ class ZHSHandler:
 
         ready = 0
         all_total = 0
-        for point, _ in groups:
-            items = self.client.ai_resources(course_id, class_id, point["knowledgeId"]) or []
-            all_total += len(items)
-            ready += sum(1 for item in items if _to_int(item.get("studyStatus")) == 1)
+        with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
+            verified = pool.map(lambda group: self.client.ai_resources(
+                course_id, class_id, group[0]["knowledgeId"]) or [], groups)
+            for items in verified:
+                all_total += len(items)
+                ready += sum(1 for item in items if _to_int(item.get("studyStatus")) == 1)
         self.log.info("%s：服务端确认 %d/%d 项资源已完成", course, ready, all_total)
         return "success" if ready == all_total and not failed else "error"
 
@@ -606,7 +619,9 @@ class ZHSHandler:
         length = self.client.ai_video_length(course_id, class_id, file_id)
         if length <= 0:
             raise ZHSError("无法获取视频时长")
-        position = int(length * schedule / 100)
+        position = max(0, min(length, int(length * schedule / 100)))
+        if self.cancel_event.is_set():
+            raise KeyboardInterrupt
         threading.Thread(
             target=self.client.open_video, kwargs={"file_id": file_id}, daemon=True, name=child_thread_name("video")
         ).start()
@@ -641,6 +656,8 @@ class ZHSHandler:
                     if attempts >= 3:
                         raise ZHSError("智慧课程进度上报失败：%s" % error) from error
                     self.sleep(1)
+                    if self.cancel_event.is_set():
+                        raise KeyboardInterrupt
             self.progress.detail(f"{course} · {name} · {self._mmss(position)}/{self._mmss(length)}")
             if position == length:
                 break

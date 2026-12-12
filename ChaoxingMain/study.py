@@ -139,6 +139,13 @@ class ChaoxingStudyHandler:
                     self.progress.resources("%s · 章节" % title, finished_count, total)
         finally:
             pool.shutdown(wait=True)
+            for future in running:
+                try:
+                    future.result()
+                except (AuthenticationExpired, PlatformUnavailable) as error:
+                    fatal = error
+                except Exception:
+                    pass
         if fatal is not None:
             raise fatal
         if self.cancel_event.is_set():
@@ -180,7 +187,11 @@ class ChaoxingStudyHandler:
             return "cancelled"
         if point.get("has_finished"):
             return "skipped"
-        jobs, job_info = self.client.job_list(course, point)
+        try:
+            jobs, job_info = self.client.job_list(course, point)
+        except (AuthenticationExpired, PlatformUnavailable):
+            self.cancel_event.set()
+            raise
         if job_info.get("notOpen"):
             return "not_open"
         if jobs and self.finished_jobs:
@@ -191,7 +202,11 @@ class ChaoxingStudyHandler:
                 return "skipped"
         if not jobs:
             # 源码在 get_job_list 里顺手完成空章节；这里放在学习流程里，保证任务列表是只读的。
-            self.client.empty_page(course, point)
+            try:
+                self.client.empty_page(course, point)
+            except (AuthenticationExpired, PlatformUnavailable):
+                self.cancel_event.set()
+                raise
             return "success"
         tasks = [job for job in jobs if job["type"] != "workid"]
         if not tasks:
@@ -218,6 +233,7 @@ class ChaoxingStudyHandler:
         try:
             result = self._run_task(course, job, job_info)
         except (AuthenticationExpired, PlatformUnavailable):
+            self.cancel_event.set()
             self.progress.unit(jobid, name, "failed")
             raise
         except ChaoxingError as error:
@@ -226,7 +242,7 @@ class ChaoxingStudyHandler:
         except Exception:
             logger.exception("%s：学习任务异常", name)
             result = "error"
-        state = "done" if result == "success" else "skipped" if result == "skipped" else "failed"
+        state = {"success": "done", "skipped": "skipped", "cancelled": "queued"}.get(result, "failed")
         self.progress.unit(jobid, name, state)
         return result
 
@@ -234,13 +250,14 @@ class ChaoxingStudyHandler:
         kind = job["type"]
         if kind == "video":
             result = self.client.study_video(course, job, speed=self.speed, cancel_event=self.cancel_event,
-                                             job_info=job_info)
+                                             job_info=job_info, on_detail=self.progress.detail)
             if result == "skipped":
                 return result  # 非任务点视频，不用再试音频
             if result not in ("success", "cancelled"):
                 # 源码在视频失败后再试一次音频：有些任务点实际是音频，解码字段一样。
                 audio = self.client.study_video(course, job, speed=self.speed, kind="Audio",
-                                                cancel_event=self.cancel_event, job_info=job_info)
+                                                cancel_event=self.cancel_event, job_info=job_info,
+                                                on_detail=self.progress.detail)
                 if audio in ("success", "cancelled") or result == "forbidden":
                     result = audio
             return result

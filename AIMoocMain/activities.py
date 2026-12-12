@@ -92,12 +92,20 @@ class CourseActivities:
         return []
 
     def _generate(self, title, context, limit):
-        try:
-            result = self.ai.answer({'type': '问答', 'title': title, 'context': context})
-        except AIServiceError:
-            self.cancel_event.set()
-            raise
-        return _plain_text(result.get('answer') if isinstance(result, dict) else None, limit)
+        for attempt in range(3):
+            if self.cancel_event.is_set():
+                raise KeyboardInterrupt
+            try:
+                result = self.ai.answer({'type': '问答', 'title': title, 'context': context})
+                return _plain_text(result.get('answer') if isinstance(result, dict) else None, limit)
+            except AIError as exc:
+                if not getattr(exc, 'retryable', False) or attempt == 2:
+                    if isinstance(exc, AIServiceError):
+                        self.cancel_event.set()
+                    raise
+                delay = max(attempt + 1, min(getattr(exc, 'retry_after', 0) or 0, 300))
+                if self.cancel_event.wait(delay):
+                    raise KeyboardInterrupt
 
     def _run_discussions(self, course_id, course_info_id, course_name):
         summary = {'discussion_posted': 0, 'discussion_skipped': 0, 'discussion_failed': 0}

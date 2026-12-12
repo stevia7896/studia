@@ -5,6 +5,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from concurrent.futures import CancelledError
 
 from AIMoocMain.exam_api import ExamError, ExamServiceError, TaskUnavailableError
 from AIMoocMain.export_questions import get_questions_from_paper, paper_display_name, paper_exam_id, safe_filename
@@ -196,7 +197,7 @@ def pending_row(row, q):
 
 
 class AnswerRunner:
-    def __init__(self, api, ai, output_dir="ai_results", auto_submit=False, output=None, clock_factory=AttemptClock, *, on_log=None, on_progress=None, max_workers=1, manual_answer=None, confirm_submit=None, memory=None):
+    def __init__(self, api, ai, output_dir="ai_results", auto_submit=False, output=None, clock_factory=AttemptClock, *, on_log=None, on_progress=None, max_workers=1, manual_answer=None, confirm_submit=None, memory=None, cancel_event=None):
         self.max_workers = validate_workers(max_workers)
         self.api, self.ai, self.output_dir = api, ai, output_dir
         self.auto_submit = auto_submit
@@ -210,6 +211,11 @@ class AnswerRunner:
         # Standard answers the platform revealed for submitted attempts (ai.memory).
         self.memory = memory
         self.learned = set()
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+
+    def _check_cancel(self):
+        if self.cancel_event.is_set():
+            raise CancelledError()
 
     def learn(self, course, exam_id, task_ids):
         """Learn the standard answers of submitted attempts; never lets a failure stop the paper."""
@@ -230,19 +236,23 @@ class AnswerRunner:
     def wait_for_ai(self, clock, delay):
         """Keep deadlines responsive during provider cooldowns and retries."""
         while delay > 0:
+            self._check_cancel()
             clock.check()
             interval = min(delay, 0.25)
             time.sleep(interval)
             delay -= interval
         clock.check()
+        self._check_cancel()
 
     def answer_question(self, question, clock, on_retry=None, guess=False):
         """Retry only AI generation, preserving the paper and completed answers."""
         clock.check()
+        self._check_cancel()
         cooldown = self.service_cooldown_until - time.monotonic()
         if cooldown > 0:
             self.wait_for_ai(clock, cooldown)
         for attempt in range(3):
+            self._check_cancel()
             clock.check()
             try:
                 return self.ai.guess(question) if guess else self.ai.answer(question)
@@ -281,7 +291,7 @@ class AnswerRunner:
                 stream.write(str(os.getpid()))
             return self._run_paper(course, item, category)
         finally:
-            lock.unlink()
+            lock.unlink(missing_ok=True)
 
     def _run_paper(self, course, item, category):
         exam_id = paper_exam_id(item)
@@ -317,6 +327,7 @@ class AnswerRunner:
         # fully prepared; the previous attempt stays readable for a later retry.
         fresh_checkpoint_ready = False
         try:
+            self._check_cancel()
             # The browser uses this same paper endpoint for '再次答题'. Older
             # submitted attempts must not prevent opening a fresh draft.
             records = self.api.records(exam_id)
@@ -325,7 +336,9 @@ class AnswerRunner:
             availability = task_availability(item, category)
             if not availability.available:
                 raise TaskUnavailableError(availability.reason)
+            self._check_cancel()
             paper = self.api.paper(exam_id)
+            self._check_cancel()
             task = paper.get("taskExamRecord") or {}
             if str(paper.get("tjzt")) == "1" or str(task.get("status")) != "0":
                 raise ExamError("平台未提供新的可作答记录，本次无法再次作答；请检查剩余次数和开放状态")
@@ -456,12 +469,14 @@ class AnswerRunner:
             if self.max_workers > 1 and question_total > 1:
                 parallel = ParallelAnswers(self.ai, [None if position in entries or position in pending_positions else q
                                                      for position, (_, q, _) in enumerate(items)],
-                                           self.max_workers, clock)
+                                           self.max_workers, clock, cancel_event=self.cancel_event)
                 parallel.cooldown_until = self.service_cooldown_until
             self.progress.questions("AI 生成 · 等待答案", completed, question_total)
             results = parallel.answers() if parallel is not None else ((i, None) for i in range(len(items)))
 
             for position, generated in results:
+                if parallel is None:
+                    self._check_cancel()
                 value, prepared, preparation_error = items[position]
                 if position in entries or position in pending_positions:
                     continue
@@ -488,6 +503,7 @@ class AnswerRunner:
                         answer = self.answer_question(model_question(q), clock,
                             on_retry=lambda retry: self.progress.questions(
                                 stage + " · 重试 %s/2" % retry, completed, question_total))
+                    item_report.update(answer)
                     self.progress.questions(stage + " · 校验答案", completed, question_total)
                     try:
                         entry = answer_record(q, answer.get("answer"))
@@ -502,20 +518,26 @@ class AnswerRunner:
                     item_report["record"] = entry
                     item_report["source"] = "ai"
                     item_report["question_fingerprint"] = question_fingerprint(q)
+                except CancelledError:
+                    save_answer(position, item_report)
+                    raise
                 except (ValueError, TypeError, AIError) as exc:
                     item_report["error"] = str(exc)
                     if isinstance(exc, AIServiceError):
                         save_answer(position, item_report)
+                        self._check_cancel()
                         report.update(status="ai_error", message=str(exc))
                         return report
                     if parallel is not None and parallel.fatal_error is not None:
                         save_answer(position, item_report)
+                        self._check_cancel()
                         report.update(status="ai_error", message=str(parallel.fatal_error))
                         return report
                     # Unsupported or invalid questions are reported and kept in
                     # the local report; the paper is never submitted incomplete.
                 save_answer(position, item_report)
                 write_report(path, report)
+                self._check_cancel()
                 if position in entries:
                     # Only a question with a valid, submittable answer advances
                     # the counter; failed questions stay visible as unfinished.
@@ -525,6 +547,7 @@ class AnswerRunner:
                     self.progress.questions("第 %s 题 · 答案未完成" % (position + 1), completed, question_total)
                 clock.check()
             clock.check()
+            self._check_cancel()
             if reuse_count:
                 pending_note = "，待人工补答 %s 题" % len(pending_positions) if pending_positions else ""
                 self.output("复用上一轮已校验答案 %s 题，AI 重新生成 %s 题%s"
@@ -533,6 +556,7 @@ class AnswerRunner:
                           if position not in entries and items[position][2] is None]
             if unresolved and self.auto_submit and self.manual_answer is not None:
                 for position in unresolved:
+                    self._check_cancel()
                     value, q, _ = items[position]
                     item_report = saved_answers[position]
                     reason = item_report.get("error") or "AI 未提供答案"
@@ -545,6 +569,7 @@ class AnswerRunner:
                     write_report(path, report)
                     self.progress.detail("人工补答：" + q["title"][:70])
                     clock.check()
+                    self._check_cancel()
                     try:
                         answer = self.manual_answer(q, reason)
                     except (EOFError, KeyboardInterrupt):
@@ -552,6 +577,7 @@ class AnswerRunner:
                         write_report(path, report)
                         raise
                     if answer is None:
+                        self._check_cancel()
                         report.update(status="paused", message="已保存本地报告，未交卷；下次运行可继续补答")
                         write_report(path, report)
                         return report
@@ -561,6 +587,7 @@ class AnswerRunner:
                         item_report["error"] = str(exc)
                         save_answer(position, item_report)
                         write_report(path, report)
+                        self._check_cancel()
                         continue
                     item_report.pop("error", None)
                     item_report.update(answer=answer, record=entry, source="manual",
@@ -572,6 +599,7 @@ class AnswerRunner:
                     report["pending_manual"] = [row for row in report["pending_manual"]
                                                 if row["question_number"] != item_report["question_number"]]
                     write_report(path, report)
+                    self._check_cancel()
                     self.progress.questions("已处理题目", completed, question_total)
                     self.output("人工答案 %s / %s：%s" % (position + 1, question_total, q["title"][:70]))
                     # Persist the typed answer before a deadline that may have
@@ -579,6 +607,7 @@ class AnswerRunner:
                     clock.check()
                 if len(entries) >= question_total:
                     report.pop("pending_manual", None)
+            self._check_cancel()
             if len(entries) < question_total:
                 report.update(status="needs_review", message="存在未完成或不支持的题目，仅保存本地报告，未交卷")
             elif not self.auto_submit:
@@ -593,7 +622,9 @@ class AnswerRunner:
                     # answering with all answers already complete.
                     report.update(status="preview", message="答案已补齐，等待确认交卷；未向平台提交")
                     write_report(path, report)
+                    self._check_cancel()
                     result = self.confirm_submit(report["paper"], completed, question_total) if self.confirm_submit else False
+                    self._check_cancel()
                     if result is None:
                         # The human cancelled the prompt: end the run instead of
                         # starting the queued papers with the same state.
@@ -627,6 +658,7 @@ class AnswerRunner:
                 write_report(path, report)
                 self.progress.detail("正在交卷：" + report["paper"])
                 self.progress.questions("正在交卷", completed, question_total)
+                self._check_cancel()
                 self.api.submit(payload)
                 self.progress.questions("确认交卷结果", completed, question_total)
                 if self.api.verify_submitted(exam_id, task_id):
@@ -635,6 +667,8 @@ class AnswerRunner:
                     self.learn(course, exam_id, [str(task_id)])
                 else:
                     report.update(status="submission_unknown", message="请求已发送但未确认已交卷状态，请在网页核对；不会自动重发")
+        except CancelledError:
+            report.update(status="paused", message="已停止，答案已保存到本地，未向平台提交", stop_queue=True)
         except TaskUnavailableError as exc:
             report.update(status="skipped", message=str(exc))
         except (ExamError, ValueError, TypeError, KeyError) as exc:
@@ -645,6 +679,20 @@ class AnswerRunner:
         finally:
             if parallel is not None:
                 parallel.close()
+                if report["status"] == "paused":
+                    parallel._collect(list(parallel.futures))
+                    for position, answer in parallel.results.items():
+                        if position in entries or not isinstance(answer, dict):
+                            continue
+                        question = items[position][1]
+                        item_report = dict(answer, title=question["title"], question_number=position + 1,
+                            options=model_question(question)["options"], source="ai",
+                            question_fingerprint=question_fingerprint(question))
+                        try:
+                            item_report["record"] = answer_record(question, answer.get("answer"))
+                        except (ValueError, TypeError) as exc:
+                            item_report["error"] = str(exc)
+                        save_answer(position, item_report)
                 self.service_cooldown_until = max(self.service_cooldown_until, parallel.cooldown_until)
             if clock:
                 clock.stop()

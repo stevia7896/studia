@@ -9,18 +9,22 @@
 - 默认保留页面已填答案，只补空题；无法识别已有答案控件时不保存。
 """
 import re
+import copy
 import threading
 from collections import Counter
+from concurrent.futures import CancelledError, FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import replace
 import time
 from html import unescape
 from urllib.parse import urljoin
 
-from ai.client import AIError, AIServiceError
+from ai.client import AIClient, AIError, AIServiceError
+from base.concurrency import validate_workers
 from ChaoxingMain.api import BASE_URL, ChaoxingError, WorkUnavailable
 from ChaoxingMain.decode import decode_questions_info
 from ChaoxingMain.font import FontDecodeError
 from MoocMain.log import Logger
-from reporting import Reporter
+from reporting import Reporter, child_thread_name
 from ZHSMain.answer import IMAGE, download_images
 
 logger = Logger(__name__).get_log()
@@ -82,6 +86,7 @@ def model_question(question, images=None):
         "title": prompt_title(text(question["title"])),
         "options": [{"label": option["label"], "text": prompt_body(text(option["text"]))}
                     for option in question["options"]],
+        **({"blank_count": question["blank_count"]} if "blank_count" in question else {}),
     }
 
 
@@ -119,7 +124,8 @@ def encode_answer(question, answer):
                 raise ValueError("AI 返回了未知选项")
             return options[label]
         if isinstance(answer, str):
-            answer = [part for part in re.split(r"[,，、\s]+", answer) if part]
+            answer = list(answer.strip()) if re.fullmatch(r"[A-Za-z]+", answer.strip()) else [
+                part for part in re.split(r"[,，、\s]+", answer) if part]
         if not isinstance(answer, list) or not answer:
             raise ValueError("AI 未给出多选答案")
         labels = [_option_label(item) for item in answer]
@@ -168,7 +174,7 @@ def _option_label(value):
 
 class ChaoxingExerciseRunner:
     def __init__(self, client, ai_client, *, auto_submit=False, cover_rate=0.8, on_progress=None,
-                 delay=0.0, sleep=None, cancel_event=None):
+                 delay=0.0, sleep=None, cancel_event=None, max_workers=1):
         self.client = client
         self.ai_client = ai_client
         self.auto_submit = auto_submit
@@ -177,6 +183,7 @@ class ChaoxingExerciseRunner:
         self.reporter = Reporter(on_progress)
         self.sleep = sleep if sleep is not None else time.sleep
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self.max_workers = validate_workers(max_workers)
 
     def run(self, course, point, job, job_info):
         """作答一份作业，返回 ``{"paper", "status", "message"}``。
@@ -223,6 +230,74 @@ class ChaoxingExerciseRunner:
         return self._result(name, "submitted" if submit else "saved", message)
 
     def _answer_all(self, name, questions, *, check=None, report_progress=True):
+        if self.max_workers > 1 and len(questions) > 1 and self.delay == 0 and check is None:
+            values, problems = {}, {}
+            stop = threading.Event()
+
+            def solve(question):
+                worker = copy.copy(self)
+                worker.max_workers = 1
+                owned = isinstance(self.ai_client, AIClient)
+                if owned:
+                    worker.ai_client = AIClient(replace(self.ai_client.config))
+
+                def check_stopped():
+                    if stop.is_set() or self.cancel_event.is_set():
+                        raise CancelledError()
+
+                try:
+                    check_stopped()
+                    return worker._answer_all(name, [question], check=check_stopped, report_progress=False)
+                except AIServiceError:
+                    stop.set()
+                    raise
+                finally:
+                    if owned:
+                        worker.ai_client.session.close()
+
+            pending = {}
+            remaining = iter(questions)
+            completed = 0
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(questions)),
+                                    thread_name_prefix=child_thread_name("cx-answer")) as pool:
+                try:
+                    exhausted = False
+                    while pending or not exhausted:
+                        while not exhausted and not stop.is_set() and not self.cancel_event.is_set() and len(pending) < self.max_workers:
+                            question = next(remaining, None)
+                            if question is None:
+                                exhausted = True
+                                break
+                            existing = question.get("existing_answer") or ""
+                            if (all(part.strip() for part in existing) if isinstance(existing, list) else existing.strip()):
+                                values[question["id"]] = existing
+                                completed += 1
+                            elif unsupported_reason(question):
+                                problems[question["id"]] = unsupported_reason(question)
+                                completed += 1
+                            else:
+                                pending[pool.submit(solve, question)] = question
+                        if not pending:
+                            break
+                        done, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            pending.pop(future)
+                            try:
+                                answered, failed = future.result()
+                            except CancelledError:
+                                continue
+                            values.update(answered)
+                            problems.update(failed)
+                            completed += 1
+                        if report_progress:
+                            self.reporter.questions(name, completed, len(questions))
+                finally:
+                    stop.set()
+                    for future in pending:
+                        future.cancel()
+            if report_progress:
+                self.reporter.questions(name, completed, len(questions))
+            return values, problems
         values, problems = {}, {}
         for index, question in enumerate(questions):
             if check:
@@ -249,19 +324,38 @@ class ChaoxingExerciseRunner:
                 if images and pictures is None:
                     raise ValueError("题目图片无法下载或不是有效图片，需要人工处理")
                 media = {"images": pictures} if pictures else {}
-                if check:
-                    check()
-                response = self.ai_client.answer(asked, **media)
-                try:
-                    values[question["id"]] = encode_answer(question, response["answer"])
-                except ValueError as error:
-                    # 和 MOOC、智慧树一致：没把握（null）或格式不对就再问一次，要它给出最可能的答案；
-                    # 一道题空着，覆盖率不够就整份不交。
-                    logger.info("%s：第 %d 题 AI 没给出可用答案（%s），改为让它给出最可能的答案", name, index + 1, error)
+                for guess in (False, True):
+                    for attempt in range(3):
+                        if check:
+                            check()
+                        if self.cancel_event.is_set():
+                            return values, problems
+                        try:
+                            response = self.ai_client.answer(asked, **({"guess": True} if guess else {}), **media)
+                            break
+                        except AIError as error:
+                            if not getattr(error, "retryable", False) or attempt == 2:
+                                raise
+                            delay = max(attempt + 1, min(getattr(error, "retry_after", 0) or 0, 300))
+                            while delay > 0:
+                                if check:
+                                    check()
+                                if self.cancel_event.is_set():
+                                    return values, problems
+                                pause = min(delay, 0.25)
+                                self.sleep(pause)
+                                delay -= pause
                     if check:
                         check()
-                    response = self.ai_client.answer(asked, guess=True, **media)
-                    values[question["id"]] = encode_answer(question, response["answer"])
+                    if self.cancel_event.is_set():
+                        return values, problems
+                    try:
+                        values[question["id"]] = encode_answer(question, response["answer"])
+                        break
+                    except ValueError as error:
+                        if guess:
+                            raise
+                        logger.info("%s：第 %d 题 AI 没给出可用答案（%s），改为让它给出最可能的答案", name, index + 1, error)
             except AIServiceError:
                 raise
             except AIError as error:
